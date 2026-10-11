@@ -14,6 +14,7 @@ struct Push {
   float2 atlasSize;
   float2 scroll;     // (unused in fragment; keeps push layout identical)
 };
+
 [[vk::push_constant]] ConstantBuffer<Push> push;
 
 // An ARRAY sampler, always — a single-page atlas is bound as a one-layer array
@@ -21,8 +22,60 @@ struct Push {
 // sample. One shader, one pipeline, whatever the atlas is.
 [[vk::binding(0, 0)]] Sampler2DArray msdf;
 
+// 1 when the colour attachment blends in linear light: an sRGB view of the
+// swapchain image, or a float linear swapchain. 0 is the legacy UNORM (and
+// PQ) path. Constant id 1, not 0 — id 0 is OUTPUT_ENCODE in the other
+// shaders, and this file must not include output_encode.slang. The font
+// engine's own Android slang compile does not have that include path, and a
+// default of 0 leaves a pipeline that never sets the constant on the old
+// encode. Renderer::createMsdfPipeline is what sets it.
+//
+// The two results are textCoverLinear and textCoverLegacy in
+// framework/vk_canvas/core/text_cover.hh. That header is the tested copy.
+[[vk::constant_id(1)]] const int LINEAR_SURFACE = 0;
+
 float median(float r, float g, float b) {
   return max(min(r, g), min(max(r, g), b));
+}
+
+// Authored colours are display-referred sRGB. These are the IEC curve, the
+// same one text_cover.hh uses. Kept here rather than included: see above.
+float3 srgbToLinear(float3 c) {
+  return select(c <= 0.04045,
+                c / 12.92,
+                pow((c + 0.055) / 1.055, 2.4));
+}
+float3 linearToSrgb(float3 c) {
+  return select(c <= 0.0031308,
+                c * 12.92,
+                1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+// Premultiplied coverage. The pipeline's colour source factor is ONE
+// (createMsdfPipeline); these two are one change.
+//
+// LINEAR_SURFACE 0 — the attachment is UNORM, presented as SRGB_NONLINEAR,
+// so fixed-function blend treats the stored bytes as linear. Encode the
+// premultiplied source and let ONE / ONE_MINUS_SRC_ALPHA add it. Exact when
+// the destination is black, which is why light type on a dark page stays
+// the right weight (gamma SRC_ALPHA at 50% white is ~128, linear is ~178).
+// On a chromatic or light page the destination's share is still attenuated
+// in gamma, the edge goes pale, and a channel can clamp to white. That is
+// the ring around pink type. This branch is the fallback for a device that
+// cannot open an sRGB view, and for PQ.
+//
+// LINEAR_SURFACE 1 — the attachment is an sRGB view or a linear float
+// surface. The hardware decodes the destination, blends in linear light, and
+// (for sRGB) encodes on store. The source must already be linear. Encoding
+// here as well would encode twice and wash the glyph out. Alpha is coverage
+// and is not an sRGB quantity; the hardware does not convert it.
+// select() rather than ?: — componentwise, and Slang deprecates the
+// non-short-circuiting ?: for that.
+float4 compositeCoverage(float3 srgbColor, float cov) {
+  float3 lin = srgbToLinear(srgbColor) * cov;
+  if (LINEAR_SURFACE != 0)
+    return float4(lin, cov);
+  return float4(linearToSrgb(lin), cov);
 }
 
 struct PSIn {
@@ -50,34 +103,9 @@ float4 main(PSIn i) : SV_Target {
   // THIS IS THE BRANCH MATRIX PLAYER RUNS. Its RasterFont reports
   // TextMode::Raster, so mtsdf == 2 on every text draw in that app; the MSDF
   // path below is never taken there.
-  //
-  // The premultiply here is the same linear-light composite the MSDF path does,
-  // and it carries the same caveat — see the long comment further down before
-  // changing either. In short: emitting `srgbEncode(linear(colour) * coverage)`
-  // against a ONE / ONE_MINUS_SRC_ALPHA blend is EXACT when the destination is
-  // black and degrades as the destination brightens, because the destination's
-  // own share is still attenuated in gamma space.
-  //
-  // What keeps that accurate in practice is an invariant of the APP, not of this
-  // shader: text is never drawn on top of album art. Captions sit under the
-  // artwork and are clipped to its width, and the now-playing marker is a bar
-  // below the tile rather than a badge on it — so the destination behind
-  // essentially all text is a near-black theme colour (~#0d0d0d, 0.4% linear).
-  //
-  // A future feature that overlays a title on a bright image would step outside
-  // that assumption, and its edges would be wrong in a way that looks like bad
-  // antialiasing rather than like bad blending. The fix at that point is the
-  // mutable-format sRGB view described below, not a tweak up here.
   if (push.mtsdf > 1.5) {
     float rcov = i.color.a * msd.r;
-    float3 rlin = select(i.color.rgb <= 0.04045,
-                         i.color.rgb / 12.92,
-                         pow((i.color.rgb + 0.055) / 1.055, 2.4));
-    float3 rblended = rlin * rcov;
-    float3 rout = select(rblended <= 0.0031308,
-                         rblended * 12.92,
-                         1.055 * pow(rblended, 1.0 / 2.4) - 0.055);
-    return float4(rout, rcov);
+    return compositeCoverage(i.color.rgb, rcov);
   }
 
   float  sd  = median(msd.r, msd.g, msd.b);
@@ -113,44 +141,5 @@ float4 main(PSIn i) : SV_Target {
   float screenPxDist = screenPxRange * (sd - 0.5);
   float a = clamp(screenPxDist + 0.5, 0.0, 1.0);
   float cov = i.color.a * a;
-
-  // ── Gamma-correct coverage blending ──────────────────────────────────────
-  //
-  // The swapchain is R8G8B8A8_UNORM presented as SRGB_NONLINEAR: the bytes we
-  // write ARE sRGB-encoded, but fixed-function blending operates on them as if
-  // they were linear. So the ordinary SRC_ALPHA blend mixes coverage in gamma
-  // space, which is simply wrong — and wrong in a direction that is very
-  // visible for a dark theme with light text.
-  //
-  // Concretely, light text (sRGB 0.9) at 50% coverage over the app's near-black
-  // background: gamma-space blending yields sRGB 0.485, while correct
-  // linear-light blending yields sRGB 0.66. Every antialiased edge pixel comes
-  // out too dark, which reads as text that is too THIN.
-  //
-  // Fix: output PREMULTIPLIED colour that has already been composited in linear
-  // light, and let the pipeline add it (srcColorBlendFactor is ONE — see
-  // createMsdfPipeline in renderer.cc; the two must change together).
-  //
-  //   correct = srgbEncode(linear(colour) * coverage)
-  //
-  // This is EXACT when the destination is black and degrades smoothly as the
-  // destination brightens, because the destination's own share is still
-  // attenuated by (1 - cov) in gamma space. That assumption is a very good fit
-  // here: the theme background is ~#0d0d0d, i.e. 0.4% linear — essentially
-  // black. It is least accurate for text drawn over bright album art.
-  //
-  // The exact alternative is a VK_KHR_swapchain_mutable_format sRGB *view* of
-  // the same swapchain image, which would make the hardware blend in linear
-  // light against the real destination. That needs its own render pass and
-  // framebuffers for the text draw alone; deliberately not done here.
-  // select() rather than ?: — these are componentwise vector conditions, and
-  // Slang deprecates the non-short-circuiting ?: for exactly this use.
-  float3 lin = select(i.color.rgb <= 0.04045,
-                      i.color.rgb / 12.92,
-                      pow((i.color.rgb + 0.055) / 1.055, 2.4));
-  float3 blended = lin * cov;
-  float3 outRgb = select(blended <= 0.0031308,
-                         blended * 12.92,
-                         1.055 * pow(blended, 1.0 / 2.4) - 0.055);
-  return float4(outRgb, cov);
+  return compositeCoverage(i.color.rgb, cov);
 }
