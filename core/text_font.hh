@@ -86,6 +86,16 @@ class TextFont {
 
   virtual bool hasCodepoint(uint32_t cp) const = 0;
 
+  // True when `cp` resolves through a face registered specifically to claim
+  // it (RasterFont::addOverride), not through ordinary coverage.
+  //
+  // The default is hasCodepoint(): a font with no override concept (MsdfFont)
+  // cannot distinguish the two, and for its consumers that is the right
+  // answer. RasterFont overrides this so the icon path can tell an icon face
+  // from New Computer Modern's own U+E000 ligature glyphs — the distinction
+  // hasCodepoint() alone cannot make.
+  virtual bool hasOverride(uint32_t cp) const { return hasCodepoint(cp); }
+
   // ── What Renderer needs (atlas upload) ────────────────────────────────────
 
   // Metrics usable for measuring/layout. Deliberately NOT tied to the CPU atlas

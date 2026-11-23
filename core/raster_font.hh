@@ -119,6 +119,14 @@ class RasterFont : public TextFont {
   // which one it means.
   bool addOverride(AssetReader& reader, const char* fontPath);
 
+  // Same as addOverride(), for bytes already in memory. Used by the icon face,
+  // which is compiled into the binary so no packaging path can separate it
+  // from the codepoints in ui_icons.gen.h.
+  //
+  // The face takes its own copy (FreeType parses the bytes lazily), so `data`
+  // only has to be valid for the duration of this call.
+  bool addOverrideFromMemory(const void* data, size_t size);
+
   // Register exactly what `src` has registered, over the SAME font bytes.
   //
   // For a second window. Opening the faces from disk again costs a full re-read
@@ -208,6 +216,7 @@ class RasterFont : public TextFont {
   uint32_t keyForStyle(FontStyle s, uint32_t cp) const override;
   float kernEmStyled(FontStyle s, uint32_t prevCp, uint32_t cp) const override;
   bool  hasCodepoint(uint32_t cp) const override;
+  bool  hasOverride(uint32_t cp) const override;
 
   // Validity is about the FACES, not about what has been baked yet.
   //

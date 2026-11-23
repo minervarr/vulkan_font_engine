@@ -29,6 +29,22 @@ namespace {
 //
 // See addFallback()/addOverride() for the invariant this rests on and what
 // would invalidate it.
+bool loadFaceFromMemory(const uint8_t* data, size_t size, vfe::RasterFace& face,
+                        vfe::KernTable* kern, const char* label) {
+  if (!data || size == 0) {
+    VFE_LOGE("Raster", "Raster: empty font %s", label);
+    return false;
+  }
+  if (!face.openFromMemory(data, size)) {
+    VFE_LOGE("Raster", "Raster: cannot open font %s", label);
+    return false;
+  }
+  // Not an error when absent: some faces genuinely have no GPOS kern data and
+  // simply lay out unkerned. See gpos_kern.hh.
+  if (kern) vfe::parseGposKernPairs(data, size, *kern);
+  return true;
+}
+
 bool loadFace(AssetReader& reader, const char* path, vfe::RasterFace& face,
               vfe::KernTable* kern) {
   std::vector<uint8_t> buf;
@@ -36,14 +52,7 @@ bool loadFace(AssetReader& reader, const char* path, vfe::RasterFace& face,
     VFE_LOGE("Raster", "Raster: cannot read font %s", path);
     return false;
   }
-  if (!face.openFromMemory(buf.data(), buf.size())) {
-    VFE_LOGE("Raster", "Raster: cannot open font %s", path);
-    return false;
-  }
-  // Not an error when absent: some faces genuinely have no GPOS kern data and
-  // simply lay out unkerned. See gpos_kern.hh.
-  if (kern) vfe::parseGposKernPairs(buf.data(), buf.size(), *kern);
-  return true;
+  return loadFaceFromMemory(buf.data(), buf.size(), face, kern, path);
 }
 
 }  // namespace
@@ -104,6 +113,15 @@ bool RasterFont::addFallback(AssetReader& reader, const char* fontPath,
 bool RasterFont::addOverride(AssetReader& reader, const char* fontPath) {
   auto f = std::make_unique<Face>();
   if (!loadFace(reader, fontPath, f->raster, nullptr)) return false;
+  overrides_.push_back(std::move(f));
+  return true;
+}
+
+bool RasterFont::addOverrideFromMemory(const void* data, size_t size) {
+  auto f = std::make_unique<Face>();
+  if (!loadFaceFromMemory(static_cast<const uint8_t*>(data), size, f->raster,
+                          nullptr, "embedded icon face"))
+    return false;
   overrides_.push_back(std::move(f));
   return true;
 }
@@ -188,6 +206,12 @@ const RasterFont::Face* RasterFont::faceFor(FontStyle style, uint32_t cp) const 
 
 bool RasterFont::hasCodepoint(uint32_t cp) const {
   return faceFor(FontStyle::Roman, cp) != nullptr;
+}
+
+bool RasterFont::hasOverride(uint32_t cp) const {
+  for (const auto& f : overrides_)
+    if (f && f->raster.isOpen() && f->raster.hasCodepoint(cp)) return true;
+  return false;
 }
 
 uint32_t RasterFont::keyForStyle(FontStyle s, uint32_t cp) const {
