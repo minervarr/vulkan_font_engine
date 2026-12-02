@@ -22,8 +22,10 @@ class CurveRasterizer {
   // pixel are out of reach of the rightward ray and skipped for free.
   // See shaders_src/coverage.slang's MAX_PER_WIND_TILE comment: raised from
   // 64 after tools/coverage_test proved silent registration drops past
-  // capacity can flip winding parity for a busy tile-row cell.
-  static constexpr uint32_t MAX_WINDING_PER_TILE = 256;
+  // capacity can flip winding parity for a busy tile-row cell. Raised to 1024
+  // with the 2026 Equal Earth map work (D15) so every consumer of the shared
+  // tiling/coverage shaders allocates the same winding stride.
+  static constexpr uint32_t MAX_WINDING_PER_TILE = 1024;
   static constexpr uint32_t WIND_STRIDE_U32      = MAX_WINDING_PER_TILE + 1;
 
   void init(VkDevice device, VkPhysicalDevice physicalDevice,

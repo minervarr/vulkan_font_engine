@@ -55,7 +55,7 @@ static constexpr float TYPE_QUAD  = 5.0f;
 static constexpr float TYPE_LINE  = 6.0f;
 
 static constexpr uint32_t TILE_SIZE           = 16;
-static constexpr uint32_t MAX_PER_WIND_TILE   = 256;  // must match tiling.slang/coverage.slang
+static constexpr uint32_t MAX_PER_WIND_TILE   = 1024; // must match tiling.slang/coverage.slang
 
 using Curve = std::vector<float>;  // one CURVE_FLOATS-length record
 

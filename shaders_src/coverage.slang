@@ -20,7 +20,7 @@ struct PushConstants {
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
 
 static const uint TILE_STRIDE       = 257;   // 1 count + 256 curve indices per SDF tile
-static const uint WIND_STRIDE       = 257;   // 1 count + 256 winding indices per winding-tile
+static const uint WIND_STRIDE       = 1025;  // 1 count + 1024 winding indices per winding-tile
 static const uint MAX_PER_TILE      = 256u;  // must match tiling.slang + host
 // Raised from 64: a busy tile-row cell (many curve edges whose bounding
 // boxes' rightmost tile all fall in the same 16px column) can silently drop
@@ -32,7 +32,7 @@ static const uint MAX_PER_TILE      = 256u;  // must match tiling.slang + host
 // tools/coverage_test's Test D, which reproduces this concretely. 256 makes
 // real-world triggering far less likely; it is a mitigation, not a proof of
 // impossibility — the underlying capacity is still finite.
-static const uint MAX_PER_WIND_TILE = 256u;
+static const uint MAX_PER_WIND_TILE = 1024u;
 
 // ── Robust winding-crossing helpers ─────────────────────────────────────────
 //
@@ -283,7 +283,14 @@ float4 shadePixel(uint px, uint py, float fpx, float fpy)
 
     int    totalWinding = 0;
     float4 windingColor = float4(1.0, 1.0, 1.0, 1.0);
-    float  nearestX     = 1e30;   // X of the closest crossing right of the pixel
+    // Keep the nearest crossing of EACH sign, not one nearest overall. Two
+    // adjacent filled regions share a border, so that border emits two
+    // coincident crossings with opposite signs and the first-emitted country
+    // would otherwise colour the other side of the shared edge. The exit
+    // crossing of the region containing the pixel is the nearest one whose
+    // sign matches totalWinding; the other sign belongs to the neighbour.
+    float  nearestX[2]  = { 1e30, 1e30 };
+    float4 colorBySign[2] = { float4(1.0), float4(1.0) };
 
     for (uint tx = pixelTx; tx < push.tileCountX; tx++) {
       uint cellOffset = (ty * push.tileCountX + tx) * WIND_STRIDE;
@@ -307,19 +314,18 @@ float4 shadePixel(uint px, uint py, float fpx, float fpy)
         if (ciType == 6u) contrib = windingContribLine(base, fpx, fpy, curveNearX);
         if (contrib != 0) {
           totalWinding += contrib;
-          // Adopt the colour of the curve whose crossing is closest to the
-          // right of the pixel — that is the right edge of the glyph the pixel
-          // belongs to, so adjacent glyphs of other colours don't bleed in.
-          if (curveNearX < nearestX) {
-            nearestX = curveNearX;
-            windingColor = float4(curves[base+9],  curves[base+10],
-                                  curves[base+11], curves[base+12]);
+          int slot = (contrib > 0) ? 0 : 1;
+          if (curveNearX < nearestX[slot]) {
+            nearestX[slot] = curveNearX;
+            colorBySign[slot] = float4(curves[base+9],  curves[base+10],
+                                       curves[base+11], curves[base+12]);
           }
         }
       }
     }
 
     if (totalWinding != 0) {
+      windingColor = colorBySign[totalWinding > 0 ? 0 : 1];
       float effA = windingColor.a;
       float4 src = float4(windingColor.rgb * effA, effA);
       color = src + color * (1.0 - src.a);
